@@ -1,17 +1,278 @@
 //@version=6
 library("Condor_Library", overlay=true)
 
-// OB detector — returns arrays/tuples; filled in Step 3
-// export ob_detect(...) => ...
+// ──────────────────────────────────────────────────────────────────────────────
+// Helpers
+// ──────────────────────────────────────────────────────────────────────────────
+f_resolveTf(tf) =>
+    // fallback to chart tf if empty
+    na(tf) or str.length(tf) == 0 ? timeframe.period : tf
 
-// BOS detector (two-candle legs, close-based, equality allowed)
-// export bos_detect(...) => ...
+_pivH(srcH, int l) => ta.pivothigh(srcH, l, l)
+_pivL(srcL, int l) => ta.pivotlow(srcL, l, l)
 
-// FVG detector (directional validity + 90% fill rule)
-// export fvg_detect(...) => ...
+// 2-candle "leg validity": at least two consecutive candles of same color before the pivot
+// (approximation consistent with your spec to avoid fake micro-swings). :contentReference[oaicite:7]{index=7}
+_legOK2(bool forHigh) =>
+    up2   = (close[1] > open[1]) and (close[2] > open[2])
+    dn2   = (close[1] < open[1]) and (close[2] < open[2])
+    forHigh ? up2 : dn2
 
-// Divergence (VuManChu/MC-style dots on confirmed pivots)
-// export div_detect(...) => ...
+_crossUp(float s, float level, bool allowEqual) =>
+    allowEqual ? (s >= level and nz(s[1]) < level) : ta.crossover(s, level)
 
-// VWAP helpers (daily reset at Asia open)
-// export vwap_daily(...) => ...
+_crossDn(float s, float level, bool allowEqual) =>
+    allowEqual ? (s <= level and nz(s[1]) > level) : ta.crossunder(s, level)
+
+// Directional validity for FVG: all three candles same color. :contentReference[oaicite:8]{index=8}
+_dirValid(bool bull) =>
+    bull ? ((close[2] > open[2]) and (close[1] > open[1]) and (close > open))
+         : ((close[2] < open[2]) and (close[1] < open[1]) and (close < open))
+
+// ──────────────────────────────────────────────────────────────────────────────
+// BOS — Break of Structure (2‑candle legs; close-based)
+// Returns: [bosUp, bosDn, level, swingBarTime, swingTf]
+// ──────────────────────────────────────────────────────────────────────────────
+export bos_detect(string tf, int pivotLen, bool useCloseBreak, bool allowEqual) =>
+    _tf   = f_resolveTf(tf)
+    // compute on target tf - get raw data first
+    _c    = request.security(syminfo.tickerid, _tf, close,        barmerge.gaps_off, barmerge.lookahead_off)
+    _h    = request.security(syminfo.tickerid, _tf, high,         barmerge.gaps_off, barmerge.lookahead_off)
+    _l    = request.security(syminfo.tickerid, _tf, low,          barmerge.gaps_off, barmerge.lookahead_off)
+    _t    = request.security(syminfo.tickerid, _tf, time,         barmerge.gaps_off, barmerge.lookahead_off)
+    
+    // calculate pivots and leg validity on current timeframe
+    _ph   = _pivH(_h, pivotLen)
+    _pl   = _pivL(_l, pivotLen)
+    _legHi= _legOK2(true)
+    _legLo= _legOK2(false)
+
+    // last VALID swings (enforce 2-candle leg)
+    _lastHi = ta.valuewhen(not na(_ph) and _legHi, _ph, 0)
+    _hiTime = ta.valuewhen(not na(_ph) and _legHi, _t,  0)
+    _lastLo = ta.valuewhen(not na(_pl) and _legLo, _pl, 0)
+    _loTime = ta.valuewhen(not na(_pl) and _legLo, _t,  0)
+
+    _brUp = useCloseBreak ? _crossUp(_c,  nz(_lastHi), allowEqual) : _crossUp(_h, nz(_lastHi), allowEqual)
+    _brDn = useCloseBreak ? _crossDn(_c,  nz(_lastLo), allowEqual) : _crossDn(_c, nz(_lastLo), allowEqual)
+
+    retHiTime = nz(_hiTime)
+    retLoTime = nz(_loTime)
+    // Prefer the most recent event this bar
+    bosUp = _brUp
+    bosDn = _brDn
+    lvl   = bosUp ? nz(_lastHi) : bosDn ? nz(_lastLo) : na
+    sTime = bosUp ? retHiTime : bosDn ? retLoTime : na
+    [bosUp, bosDn, lvl, sTime, _tf]
+
+// ──────────────────────────────────────────────────────────────────────────────
+// FVG — ICT 3‑bar gap with "directional validity" + 90% mitigation
+// Returns: [newBullFvg, newBearFvg, top, bot, isStrongDirectional, mitigated90, fvgTime, tf]
+//   Bullish FVG: high[n-2] < low[n] ; Bearish FVG: low[n-2] > high[n]
+//   90% mitigation: price retraces >= 90% of the gap height. :contentReference[oaicite:9]{index=9}
+export fvg_detect(string tf, float mitigationPct) =>
+    _tf   = f_resolveTf(tf)
+    _h2   = request.security(syminfo.tickerid, _tf, high[2], barmerge.gaps_off, barmerge.lookahead_off)
+    _l2   = request.security(syminfo.tickerid, _tf, low[2],  barmerge.gaps_off, barmerge.lookahead_off)
+    _h    = request.security(syminfo.tickerid, _tf, high,    barmerge.gaps_off, barmerge.lookahead_off)
+    _l    = request.security(syminfo.tickerid, _tf, low,     barmerge.gaps_off, barmerge.lookahead_off)
+    _o    = request.security(syminfo.tickerid, _tf, open,    barmerge.gaps_off, barmerge.lookahead_off)
+    _c    = request.security(syminfo.tickerid, _tf, close,   barmerge.gaps_off, barmerge.lookahead_off)
+    _t    = request.security(syminfo.tickerid, _tf, time,    barmerge.gaps_off, barmerge.lookahead_off)
+
+    bullNow = _h2 < _l
+    bearNow = _l2 > _h
+
+    // zone top/bottom
+    bullTop = bullNow ? _l : na
+    bullBot = bullNow ? _h2 : na
+    bearTop = bearNow ? _l2 : na
+    bearBot = bearNow ? _h  : na
+
+    // directional validity
+    dirBull = request.security(syminfo.tickerid, _tf, _dirValid(true),  barmerge.gaps_off, barmerge.lookahead_off)
+    dirBear = request.security(syminfo.tickerid, _tf, _dirValid(false), barmerge.gaps_off, barmerge.lookahead_off)
+    isStrong = (bullNow and dirBull) or (bearNow and dirBear)
+
+    // Persist last FVG zone
+    var float top  = na
+    var float bot  = na
+    var bool  isB  = false
+    var float born = na
+    if bullNow
+        top  := bullTop
+        bot  := bullBot
+        isB  := true
+        born := _t
+    if bearNow
+        top  := bearTop
+        bot  := bearBot
+        isB  := false
+        born := _t
+
+    gapH  = math.abs(top - bot)
+    thr   = isB ? (top - gapH * mitigationPct) : (top + gapH * mitigationPct)   // 90% fill target (mitigationPct=0.9)
+    mitig = isB ? (_l <= thr) : (_h >= thr)
+
+    [bullNow, bearNow, top, bot, isStrong, mitig, born, _tf]
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Order Block — last opposite candle before displacement; first‑touch mitigation
+// Returns: [hasZone, isBull, top, bot, obTime, tf, firstTouchNow]
+//   Zone style defaults to BODY; set wickMode=true to use wicks. First touch only. :contentReference[oaicite:10]{index=10}
+export ob_last(string tf, bool wickMode) =>
+    _tf   = f_resolveTf(tf)
+    _o    = request.security(syminfo.tickerid, _tf, open,  barmerge.gaps_off, barmerge.lookahead_off)
+    _c    = request.security(syminfo.tickerid, _tf, close, barmerge.gaps_off, barmerge.lookahead_off)
+    _h    = request.security(syminfo.tickerid, _tf, high,  barmerge.gaps_off, barmerge.lookahead_off)
+    _l    = request.security(syminfo.tickerid, _tf, low,   barmerge.gaps_off, barmerge.lookahead_off)
+    _t    = request.security(syminfo.tickerid, _tf, time,  barmerge.gaps_off, barmerge.lookahead_off)
+
+    // displacement triggers (simple, robust; refine later with your preferred strength filter)
+    bullDispl = (_c > _h[1]) and (_o[1] > _c[1])           // last down candle, break upward
+    bearDispl = (_c < _l[1]) and (_o[1] < _c[1])           // last up candle, break downward
+
+    newBullOB = bullDispl
+    newBearOB = bearDispl
+
+    var float top  = na
+    var float bot  = na
+    var bool bull = false
+    var float born = na
+    if newBullOB
+        // bullish OB = last bearish candle range
+        top  := wickMode ? _h[1] : math.max(_o[1], _c[1])
+        bot  := wickMode ? _l[1] : math.min(_o[1], _c[1])
+        bull := true
+        born := _t
+    if newBearOB
+        // bearish OB = last bullish candle range
+        top  := wickMode ? _h[1] : math.max(_o[1], _c[1])
+        bot  := wickMode ? _l[1] : math.min(_o[1], _c[1])
+        bull := false
+        born := _t
+
+    // first-touch = single-use zone until consumed
+    var bool consumed = false
+    touchNow = na(top) or na(bot) ? false : ((bull and (_l <= top) and (_l >= bot)) or (not bull and (_h >= bot) and (_h <= top)))
+    if not consumed and touchNow
+        consumed := true
+    hasZone = not na(top) and not consumed
+    [hasZone, bull, top, bot, born, _tf, touchNow]
+
+// Scan OBs by TF priority (e.g., M15→M12→…→M1) and return the first eligible zone
+export ob_pick(string tf1, string tf2, string tf3, string tf4, string tf5, string tf6, string tf7, string tf8, string tf9, bool wickMode) =>
+    tfArr = array.from(tf1, tf2, tf3, tf4, tf5, tf6, tf7, tf8, tf9)
+    resHas = false, resBull = false, resTop = 0.0, resBot = 0.0, resTime = 0.0, resTf = "", resTouch = false
+    for i = 0 to array.size(tfArr) - 1
+        _tf = array.get(tfArr, i)
+        if str.length(_tf) > 0
+            [hasZ, isB, tTop, tBot, tBorn, tTf, firstTouch] = ob_last(_tf, wickMode)
+            if hasZ
+                resHas   := true
+                resBull  := isB
+                resTop   := tTop
+                resBot   := tBot
+                resTime  := tBorn
+                resTf    := tTf
+                resTouch := firstTouch
+                break
+    [resHas, resBull, resTop, resBot, resTime, resTf, resTouch]
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Divergence — MC/VuManChu-style pivot-confirmed "dot"
+//   Returns: [bullDot, bearDot, typeCode, oscVal, dotTime, tf]
+//   typeCode: 1=Regular, 2=Hidden
+//   Modes: source='rsi' or 'macd'; dot prints only on pivot confirmation (non-repainting).
+export div_detect(string tf, string mode, string dotType, int pivL, int pivR, int rsiLen, int macdFast, int macdSlow, int macdSig) =>
+    _tf = f_resolveTf(tf)
+    _c  = request.security(syminfo.tickerid, _tf, close, barmerge.gaps_off, barmerge.lookahead_off)
+    _h  = request.security(syminfo.tickerid, _tf, high,  barmerge.gaps_off, barmerge.lookahead_off)
+    _l  = request.security(syminfo.tickerid, _tf, low,   barmerge.gaps_off, barmerge.lookahead_off)
+    _t  = request.security(syminfo.tickerid, _tf, time,  barmerge.gaps_off, barmerge.lookahead_off)
+    
+    // Calculate pivots and oscillator values on current timeframe
+    ph  = ta.pivothigh(_h, pivL, pivR)
+    pl  = ta.pivotlow (_l, pivL, pivR)
+    
+    // Get oscillator values
+    rsiVal = ta.rsi(_c, rsiLen)
+    [macdLine, macdSignal, macdHist] = ta.macd(_c, macdFast, macdSlow, macdSig)
+    macdVal = macdLine
+    
+    // Calculate oscillator pivots
+    oh  = mode == "rsi" ? ta.pivothigh(rsiVal, pivL, pivR) : ta.pivothigh(macdVal, pivL, pivR)
+    ol  = mode == "rsi" ? ta.pivotlow (rsiVal, pivL, pivR) : ta.pivotlow (macdVal, pivL, pivR)
+    osc = mode == "rsi" ? rsiVal : macdVal
+
+    // Regular: price LL & osc HL (bull) / price HH & osc LH (bear)
+    bullReg = not na(pl) and not na(ol) and (pl < nz(ta.valuewhen(not na(pl), pl, 1))) and (ol > nz(ta.valuewhen(not na(ol), ol, 1)))
+    bearReg = not na(ph) and not na(oh) and (ph > nz(ta.valuewhen(not na(ph), ph, 1))) and (oh < nz(ta.valuewhen(not na(oh), oh, 1)))
+    // Hidden: price HL & osc LL (bull) / price LH & osc HH (bear)
+    bullHid = not na(pl) and not na(ol) and (pl > nz(ta.valuewhen(not na(pl), pl, 1))) and (ol < nz(ta.valuewhen(not na(ol), ol, 1)))
+    bearHid = not na(ph) and not na(oh) and (ph < nz(ta.valuewhen(not na(ph), ph, 1))) and (oh > nz(ta.valuewhen(not na(oh), oh, 1)))
+
+    useReg = (dotType == "Regular") or (dotType == "Both")
+    useHid = (dotType == "Hidden")  or (dotType == "Both")
+
+    bullDot = (useReg and bullReg) or (useHid and bullHid)
+    bearDot = (useReg and bearReg) or (useHid and bearHid)
+    tDot    = bullDot ? 1 : bearDot ? 1 : na
+    tType   = bullDot and useHid and bullHid ? 2 : bearDot and useHid and bearHid ? 2 : 1
+
+    [bullDot, bearDot, tType, osc, _t, _tf]
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Trendline Break — base TF for construction, rendered consistently
+// Returns: [longTLBreak, shortTLBreak, lineY1, lineY2, lineTime1, lineTime2, baseTf]
+//   longs: ascending TL across lows; shorts: descending TL across highs. Confirm by close. :contentReference[oaicite:11]{index=11}
+export trendline_break(string baseTf, int pivCount, string confirm) =>
+    btf = f_resolveTf(baseTf)
+    // collect pivot points
+    srcH = request.security(syminfo.tickerid, btf, high,  barmerge.gaps_off, barmerge.lookahead_off)
+    srcL = request.security(syminfo.tickerid, btf, low,   barmerge.gaps_off, barmerge.lookahead_off)
+    srcC = request.security(syminfo.tickerid, btf, close, barmerge.gaps_off, barmerge.lookahead_off)
+    srcT = request.security(syminfo.tickerid, btf, time,  barmerge.gaps_off, barmerge.lookahead_off)
+
+    // last N pivots
+    ph = ta.valuewhen(not na(ta.pivothigh(srcH, pivCount, pivCount)), srcH, 0)
+    phT= ta.valuewhen(not na(ta.pivothigh(srcH, pivCount, pivCount)), srcT, 0)
+    pl = ta.valuewhen(not na(ta.pivotlow (srcL, pivCount, pivCount)), srcL, 0)
+    plT= ta.valuewhen(not na(ta.pivotlow (srcL, pivCount, pivCount)), srcT, 0)
+
+    // we use two most recent pivots for the TL on each side
+    // upper line (shorts): across highs
+    y1U = ph
+    y2U = ta.valuewhen(not na(ta.pivothigh(srcH, pivCount, pivCount)), srcH, 1)
+    t1U = phT
+    t2U = ta.valuewhen(not na(ta.pivothigh(srcH, pivCount, pivCount)), srcT, 1)
+    // lower line (longs): across lows
+    y1L = pl
+    y2L = ta.valuewhen(not na(ta.pivotlow(srcL, pivCount, pivCount)), srcL, 1)
+    t1L = plT
+    t2L = ta.valuewhen(not na(ta.pivotlow(srcL, pivCount, pivCount)), srcT, 1)
+
+    // evaluate break by close or wick
+    confClose = confirm == "close"
+    cBreakUp  = confClose ? (srcC > ta.linreg(y1U, 1, 0)) : (srcH > ta.linreg(y1U, 1, 0))
+    cBreakDn  = confClose ? (srcC < ta.linreg(y1L, 1, 0)) : (srcL < ta.linreg(y1L, 1, 0))
+
+    [cBreakUp, cBreakDn, y1U, y2U, t1U, t2U, btf]
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Daily Institutional VWAP (reset at 00:00 UTC by default). :contentReference[oaicite:12]{index=12}
+// Returns: [vwap, isResetNow]
+// ──────────────────────────────────────────────────────────────────────────────
+export vwap_daily(int resetUtcHour, int resetUtcMinute) =>
+    // reset when current bar's UTC time equals the anchor (00:00 by default)
+    hUTC = hour(time, "UTC")
+    mUTC = minute(time, "UTC")
+    isReset = (hUTC == resetUtcHour) and (mUTC == resetUtcMinute)
+    var float cumPV = na
+    var float cumV  = na
+    if na(cumPV) or isReset
+        cumPV := 0
+        cumV  := 0
+    cumPV += hlc3 * volume
+    cumV  += volume
+    [cumV == 0 ? na : cumPV / cumV, isReset]

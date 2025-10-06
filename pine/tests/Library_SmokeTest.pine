@@ -1,0 +1,77 @@
+//@version=6
+indicator("Condor — Library Smoke Test (Clean)", overlay=true, max_labels_count=500, max_lines_count=500)
+import SuperCodeMan/Condor_Library/6 as CND   // ⬅️ after you publish the library; adjust /version if needed
+
+// User controls
+bosTf = input.timeframe("1", "BOS TF")
+useClose = input.bool(true, "BOS uses Close")
+allowEq  = input.bool(true, "Allow Equal Break")
+pL = input.int(2, "BOS PivotLen (per TF)", minval=1)
+
+fvgTf = input.timeframe("15", "FVG TF (test)")
+mitPct = input.float(0.90, "FVG Mitigation %", minval=0.1, maxval=1.0, step=0.05)
+
+obWick = input.bool(false, "OB uses Wick Mode")
+obM15  = input.bool(true, "Scan M15")
+obM12  = input.bool(false, "Scan M12")
+obM10  = input.bool(false, "Scan M10")
+obM08  = input.bool(false, "Scan M08")
+obM06  = input.bool(false, "Scan M06")
+obM05  = input.bool(false, "Scan M05")
+obM03  = input.bool(false, "Scan M03")
+obM02  = input.bool(false, "Scan M02")
+obM01  = input.bool(false, "Scan M01")
+
+divTf   = input.timeframe("2", "Divergence TF")
+divMode = input.string("rsi", "Divergence Source", options=["rsi","macd"])
+divType = input.string("Regular", "Dot Type", options=["Regular","Hidden","Both"])
+pivL    = input.int(2, "Pivot Left", minval=1, maxval=10)
+pivR    = input.int(2, "Pivot Right", minval=1, maxval=10)
+
+tlBase  = input.timeframe("3", "Trendline Base TF")
+tlConf  = input.string("close", "TL Break Confirm", options=["close","wick"])
+
+[vwap, resetNow] = CND.vwap_daily(0, 0)
+plot(vwap, title="Daily VWAP (00:00 UTC)", linewidth=2)
+
+// BOS
+[bUp, bDn, bLvl, bTime, bTF] = CND.bos_detect(bosTf, pL, useClose, allowEq)
+plotchar(bUp, char="▲", location=location.abovebar, color=color.new(color.lime, 0), size=size.tiny, title="BOS Up")
+plotchar(bDn, char="▼", location=location.belowbar, color=color.new(color.red,  0), size=size.tiny, title="BOS Down")
+if (bUp or bDn)
+    line.new(x1=bar_index, y1=bLvl, x2=bar_index+1, y2=bLvl, extend=extend.right, color=color.new(color.gray, 85), width=1, style=line.style_dashed)
+
+// FVG
+[_bu, _be, fTop, fBot, strong, mitig, fTime, fTF] = CND.fvg_detect(fvgTf, mitPct)
+fColor = strong ? color.new(color.teal, 78) : color.new(color.orange, 78)
+if (_bu or _be)
+    boxFvg = box.new(left=bar_index, top=fTop, right=bar_index+1, bottom=fBot, bgcolor=fColor, border_color=color.new(color.gray, 60))
+if mitig
+    label.new(bar_index, fTop, text="FVG mitigated 90%", style=label.style_label_down, textcolor=color.white, color=color.new(color.purple, 0))
+
+// OB scan in TF priority order (M15→…→M1 per your spec) :contentReference[oaicite:19]{index=19}
+tf1 = obM15 ? "15" : ""
+tf2 = obM12 ? "12" : ""
+tf3 = obM10 ? "10" : ""
+tf4 = obM08 ? "8"  : ""
+tf5 = obM06 ? "6"  : ""
+tf6 = obM05 ? "5"  : ""
+tf7 = obM03 ? "3"  : ""
+tf8 = obM02 ? "2"  : ""
+tf9 = obM01 ? "1"  : ""
+[hasZ, isB, obTop, obBot, obTime, obTf, firstTouch] = CND.ob_pick(tf1, tf2, tf3, tf4, tf5, tf6, tf7, tf8, tf9, obWick)
+if hasZ
+    _c = isB ? color.new(color.green, 78) : color.new(color.red, 78)
+    box.new(bar_index, obTop, bar_index+1, obBot, bgcolor=_c, border_color=color.new(color.gray, 60))
+    label.new(bar_index, obTop, text="OB " + obTf, style=label.style_label_down, color=color.new(color.black, 0), textcolor=color.white)
+
+plotshape(hasZ and firstTouch, title="OB First Touch", style=shape.circle, size=size.tiny, color=color.new(color.yellow, 0), location=location.absolute, text="1st touch", offset=0)
+
+[bDot, sDot, dType, oscVal, dTime, dTf] = CND.div_detect(divTf, divMode, divType, pivL, pivR, 14, 12, 26, 9)
+plotshape(bDot, title="Bull Div Dot", style=shape.triangleup, color=color.lime, location=location.belowbar, size=size.tiny)
+plotshape(sDot, title="Bear Div Dot", style=shape.triangledown, color=color.red, location=location.abovebar, size=size.tiny)
+
+// TL break (one base TF so lines look the same everywhere) :contentReference[oaicite:20]{index=20}
+[brUp, brDn, y1U, y2U, t1U, t2U, btf] = CND.trendline_break(tlBase, 3, tlConf)
+plotshape(brUp, title="TL Break Up", style=shape.xcross, color=color.lime, location=location.abovebar, size=size.tiny)
+plotshape(brDn, title="TL Break Down", style=shape.xcross, color=color.red, location=location.belowbar, size=size.tiny)
