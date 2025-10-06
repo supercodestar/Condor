@@ -1,0 +1,156 @@
+//@version=6
+strategy("Condor — DBS+ Strategy (Backtest)", overlay=true, calc_on_every_tick=false, commission_value=0.0, slippage=0)
+import SuperCodeMan/Condor_Library/6 as CND
+
+// ---- Inputs (same groups as the validator, condensed) ----
+bosM1 = input.bool(true,  "BOS M1")
+bosM2 = input.bool(true,  "BOS M2")
+bosM3 = input.bool(true,  "BOS M3")
+bosM5 = input.bool(false, "BOS M5")
+
+obM15 = input.bool(true,  "OB M15")
+obM12 = input.bool(true,  "OB M12")
+obM10 = input.bool(true,  "OB M10")
+obM08 = input.bool(true,  "OB M8")
+obM06 = input.bool(true,  "OB M6")
+obM05 = input.bool(true,  "OB M5")
+obM03 = input.bool(true,  "OB M3")
+obM02 = input.bool(true,  "OB M2")
+obM01 = input.bool(true,  "OB M1")
+obUseWick = input.bool(false, "OB wick mode")
+
+tlBaseTf  = input.timeframe("3", "TL Base TF")
+tlPivots  = input.int(3, "TL pivots", minval=2, maxval=5)
+tlConfirm = input.string("close", "TL confirm", options=["close","wick"])
+
+divTf      = input.timeframe("1", "Div TF")
+divSource  = input.string("rsi", "Div source", options=["rsi","macd"])
+divType    = input.string("Regular", "Dot Type", options=["Regular","Hidden","Both"])
+
+riskMaxSL  = input.float(0.50, "Risk.MaxSLPct (%)", minval=0.05, step=0.05)
+tp1R       = input.float(1.5, "TP1 R multiple", minval=0.5, step=0.5)
+partialPct = input.float(50, "Partial % at TP1", minval=1, maxval=99, step=1)
+exitModel  = input.string("EMA9_BOS_M1_Combo", "Exit Model", options=["EMA9_BOS_M1_Combo","EMA9_M2","BOS_M1","BOS_M2"])
+
+// Asia block
+blockAsia  = input.bool(true, "Block 23:00–01:00 UTC")
+
+// ---- TL breaks ----
+[brUp, brDn, _, _, _, _, _] = CND.trendline_break(tlBaseTf, tlPivots, tlConfirm)
+longTLBreak  = brUp
+shortTLBreak = brDn
+
+// ---- BOS pack ----
+bosAnyUp = false
+bosAnyDn = false
+bosList = array.new_string(0)
+if bosM1
+    array.push(bosList, "1")
+if bosM2
+    array.push(bosList, "2")
+if bosM3
+    array.push(bosList, "3")
+if bosM5
+    array.push(bosList, "5")
+float bosLvl = na
+for i = 0 to array.size(bosList)-1
+    tf = array.get(bosList, i)
+    [u, d, lvl, _, _] = CND.bos_detect(tf, 2, true, true)
+    if u
+        bosAnyUp := true
+        bosLvl := lvl
+    if d
+        bosAnyDn := true
+        bosLvl := lvl
+
+// ---- Divergence dot ----
+[bDot, sDot, _, _, _, _] = CND.div_detect(divTf, divSource, divType, 2, 2, 14, 12, 26, 9)
+divBull = bDot
+divBear = sDot
+
+// ---- OB pick (optimized to reduce request.security calls) ----
+// Only check the most important timeframes to stay under the 40 request limit
+tf1 = obM15 ? "15" : ""
+tf2 = obM12 ? "12" : ""
+tf3 = obM10 ? "10" : ""
+tf4 = ""
+tf5 = obM06 ? "6" : ""
+tf6 = obM05 ? "5" : ""
+tf7 = obM03 ? "3" : ""
+tf8 = ""
+tf9 = ""
+[hasZ, isBull, obTop, obBot, _, obTf, _] = CND.ob_pick(tf1, tf2, tf3, tf4, tf5, tf6, tf7, tf8, tf9, obUseWick)
+
+// ---- First‑touch mitigation (entry bar) ----
+mitigNow = hasZ and ((isBull and low  <= obTop and low  >= obBot) or (not isBull and high >= obBot and high <= obTop))
+
+// ---- Risk cap from OB far edge ----
+slPctLong  = math.abs((obBot - close) / close) * 100
+slPctShort = math.abs((close - obTop) / close) * 100
+riskOKLong  = slPctLong  <= riskMaxSL
+riskOKShort = slPctShort <= riskMaxSL
+
+// ---- Session pass ----
+allowNow() =>
+    if not blockAsia
+        true
+    else
+        h = hour(time, "UTC"), m = minute(time, "UTC")
+        not ((h == 23) or (h == 0) or (h == 1 and m == 0))
+
+// ---- Entry rules (all mandatory as per DBS+) ----
+// LONG: TL break up + BOS Up + bull OB first touch + bull div dot
+enterLong  = allowNow() and longTLBreak  and bosAnyUp and isBull and mitigNow and divBull and riskOKLong
+enterShort = allowNow() and shortTLBreak and bosAnyDn and (not isBull) and mitigNow and divBear and riskOKShort
+
+// ---- Position sizing for backtest (simple 1 unit; RR math for TP1) ----
+var inTrade = false
+var float entryPrice = na
+var float stopPrice  = na
+var float rValue     = na
+if (enterLong and not inTrade)
+    entryPrice := close
+    stopPrice  := obBot
+    rValue     := entryPrice - stopPrice
+    strategy.entry("DBS+L", strategy.long)
+    inTrade := true
+if (enterShort and not inTrade)
+    entryPrice := close
+    stopPrice  := obTop
+    rValue     := stopPrice - entryPrice
+    strategy.entry("DBS+S", strategy.short)
+    inTrade := true
+
+// Partial TP1 and exit logic (subset of your Exit Matrix)
+emaLen = exitModel == "EMA9_M2" ? 9 : 9
+emaTf  = exitModel == "EMA9_M2" ? "2" : "1"
+emaX   = request.security(syminfo.tickerid, emaTf, ta.ema(close, emaLen), barmerge.gaps_off, barmerge.lookahead_off)
+
+[bosExitM1Up, bosExitM1Dn, _, _, _] = CND.bos_detect("1", 2, true, true)
+
+longTP1Hit  = inTrade and strategy.position_size > 0 and not na(rValue) and (high >= entryPrice + tp1R * rValue)
+shortTP1Hit = inTrade and strategy.position_size < 0 and not na(rValue) and (low  <= entryPrice - tp1R * rValue)
+
+if longTP1Hit
+    strategy.exit("TP1 L", from_entry="DBS+L", limit=entryPrice + tp1R*rValue, qty_percent=partialPct)
+if shortTP1Hit
+    strategy.exit("TP1 S", from_entry="DBS+S", limit=entryPrice - tp1R*rValue, qty_percent=partialPct)
+
+// Exit models
+// EMA9_BOS_M1_Combo: close remainder on BOS M1 against; if EMA9 break first, reduce exposure
+if strategy.position_size > 0
+    emaBreakLong = close < emaX
+    if exitModel == "EMA9_BOS_M1_Combo" and emaBreakLong
+        strategy.close("DBS+L", comment="EMA9")
+    if (exitModel == "BOS_M1" or exitModel == "EMA9_BOS_M1_Combo") and bosExitM1Dn
+        strategy.close("DBS+L", comment="BOS M1")
+if strategy.position_size < 0
+    emaBreakShort = close > emaX
+    if exitModel == "EMA9_BOS_M1_Combo" and emaBreakShort
+        strategy.close("DBS+S", comment="EMA9")
+    if (exitModel == "BOS_M1" or exitModel == "EMA9_BOS_M1_Combo") and bosExitM1Up
+        strategy.close("DBS+S", comment="BOS M1")
+
+// Housekeeping
+if strategy.position_size == 0
+    inTrade := false

@@ -1,0 +1,197 @@
+//@version=6
+indicator("Condor — DBS+ Validator (Clean)", overlay=true, max_labels_count=500, max_lines_count=500)
+
+// Import our Step‑3 library
+import SuperCodeMan/Condor_Library/6 as CND
+
+// ───────────── Inputs ─────────────
+groupCore   = "DBS+ Core"
+groupTL     = "Trendline"
+groupBOS    = "BOS Timeframes"
+groupOB     = "OB Search (priority top→down)"
+groupDiv    = "Divergence"
+groupRisk   = "Risk & Sessions"
+groupView   = "Display"
+
+side        = input.string("Auto", "Trade Side (debug)", options=["Auto","Longs","Shorts"], group=groupCore)
+cleanMode   = input.bool(true,  "Clean Mode", group=groupView)
+showDots    = input.bool(false, "Show Divergence Dots", group=groupView)
+showBosRay  = input.bool(true,  "Show thin BOS level ray", group=groupView)
+showOBhist  = input.bool(false, "Show recent consumed OBs (faint)", group=groupView)
+
+// Trendline (single base TF so line looks identical across all chart TFs)
+tlBaseTf    = input.timeframe("3", "Base TF for TL", group=groupTL)
+tlPivots    = input.int(3, "TL pivot count", minval=2, maxval=5, group=groupTL)
+tlConfirm   = input.string("close", "Break confirm", options=["close","wick"], group=groupTL)
+
+// BOS TFs (2‑candle rule; close‑based)
+bosM1 = input.bool(true,  "M1",  group=groupBOS)
+bosM2 = input.bool(true,  "M2",  group=groupBOS)
+bosM3 = input.bool(true,  "M3",  group=groupBOS)
+bosM5 = input.bool(false, "M5",  group=groupBOS)
+
+// OB matrix (descending priority; any subset keeps order)
+obM15 = input.bool(true,  "M15", group=groupOB)
+obM12 = input.bool(false, "M12", group=groupOB)
+obM10 = input.bool(false, "M10", group=groupOB)
+obM08 = input.bool(false, "M8",  group=groupOB)
+obM06 = input.bool(false, "M6",  group=groupOB)
+obM05 = input.bool(true,  "M5",  group=groupOB)
+obM03 = input.bool(true,  "M3",  group=groupOB)
+obM02 = input.bool(false, "M2",  group=groupOB)
+obM01 = input.bool(true,  "M1",  group=groupOB)
+obUseWick = input.bool(false, "Use wick mode (else body)", group=groupOB)
+
+// Divergence (VuManChu/MC‑style dot on pivot confirmation, non‑repainting)
+divTf      = input.timeframe("1", "Divergence TF", group=groupDiv)
+divSource  = input.string("rsi", "Oscillator", options=["rsi","macd"], group=groupDiv)
+divType    = input.string("Regular", "Dot Type", options=["Regular","Hidden","Both"], group=groupDiv)
+
+// Risk & Sessions
+riskMaxSL  = input.float(0.50, "Risk.MaxSLPct (%)", minval=0.05, step=0.05, group=groupRisk)
+blockAsia  = input.bool(true, "Block Asia 23:00–01:00 UTC", group=groupRisk)
+
+// ───────────── Helpers ─────────────
+tfYes(tfStr, enabled) => enabled ? tfStr : ""
+
+allowNow() =>
+    if not blockAsia
+        true
+    else
+        h = hour(time, "UTC"), m = minute(time, "UTC")
+        not ((h == 23) or (h == 0) or (h == 1 and m == 0))  // simple 23:00–01:00 block
+
+// ───────────── Trendline (DBS rule: shorts = TL across highs; longs = TL across lows) ─────────────
+[brUp, brDn, y1U, y2U, t1U, t2U, btf] = CND.trendline_break(tlBaseTf, tlPivots, tlConfirm)
+// We only *use* one side depending on trade direction
+longTLBreak  = brUp   // break up through descending highs line (longs)
+shortTLBreak = brDn   // break down through ascending lows line (shorts)
+plotshape(cleanMode and longTLBreak,  title="TL Break (Long)",  style=shape.xcross, color=color.lime, location=location.abovebar, size=size.tiny)
+plotshape(cleanMode and shortTLBreak, title="TL Break (Short)", style=shape.xcross, color=color.red,  location=location.belowbar, size=size.tiny)
+
+// ───────────── BOS (2‑candle swing, close‑based) ─────────────
+bosUpAny = false, bosDnAny = false
+var float lastBosLvl = na
+var string lastBosTf = ""
+bosTfList = array.new_string(0)
+if bosM1
+    array.push(bosTfList, "1")
+if bosM2
+    array.push(bosTfList, "2")
+if bosM3
+    array.push(bosTfList, "3")
+if bosM5
+    array.push(bosTfList, "5")
+// Call bos_detect for each timeframe on every calculation
+var bool bUp1 = false, var bool bDn1 = false, var float lvl1 = na, var int sTime1 = na
+var bool bUp2 = false, var bool bDn2 = false, var float lvl2 = na, var int sTime2 = na
+var bool bUp3 = false, var bool bDn3 = false, var float lvl3 = na, var int sTime3 = na
+var bool bUp5 = false, var bool bDn5 = false, var float lvl5 = na, var int sTime5 = na
+
+if bosM1
+    [bUp1, bDn1, lvl1, sTime1, _] = CND.bos_detect("1", 2, true, true)
+if bosM2
+    [bUp2, bDn2, lvl2, sTime2, _] = CND.bos_detect("2", 2, true, true)
+if bosM3
+    [bUp3, bDn3, lvl3, sTime3, _] = CND.bos_detect("3", 2, true, true)
+if bosM5
+    [bUp5, bDn5, lvl5, sTime5, _] = CND.bos_detect("5", 2, true, true)
+
+// Process results
+for i = 0 to array.size(bosTfList)-1
+    tf = array.get(bosTfList, i)
+    bUp = tf == "1" ? bUp1 : tf == "2" ? bUp2 : tf == "3" ? bUp3 : tf == "5" ? bUp5 : false
+    bDn = tf == "1" ? bDn1 : tf == "2" ? bDn2 : tf == "3" ? bDn3 : tf == "5" ? bDn5 : false
+    lvl = tf == "1" ? lvl1 : tf == "2" ? lvl2 : tf == "3" ? lvl3 : tf == "5" ? lvl5 : na
+    
+    if bUp
+        bosUpAny := true
+        lastBosLvl := lvl
+        lastBosTf  := tf
+    if bDn
+        bosDnAny := true
+        lastBosLvl := lvl
+        lastBosTf  := tf
+
+// BOS display logic
+col = bosUpAny ? color.new(color.lime, 0) : color.new(color.red, 0)
+plotchar(cleanMode and bosUpAny, char="▲", title="BOS Up", location=location.abovebar, color=col, size=size.tiny)
+plotchar(cleanMode and bosDnAny, char="▼", title="BOS Down", location=location.belowbar, color=col, size=size.tiny)
+
+if cleanMode and showBosRay and not na(lastBosLvl) and (bosUpAny or bosDnAny)
+    // Use bar_index to avoid the 500-bar future limit
+    line.new(bar_index, lastBosLvl, bar_index, lastBosLvl, extend=extend.none, color=color.new(color.gray, 85), width=1, style=line.style_dashed)
+
+// ───────────── Divergence Dot (MC/VuManChu‑style) ─────────────
+[bDot, sDot, dType, oscVal, dTime, dTf] = CND.div_detect(divTf, divSource, divType, 2, 2, 14, 12, 26, 9)
+divBullThisBar = bDot and (dTf == divTf)
+divBearThisBar = sDot and (dTf == divTf)
+// Divergence dots display
+plotshape(showDots and divBullThisBar, title="Bull Div Dot", style=shape.triangleup, color=color.lime, location=location.belowbar, size=size.tiny)
+plotshape(showDots and divBearThisBar, title="Bear Div Dot", style=shape.triangledown, color=color.red, location=location.abovebar, size=size.tiny)
+
+// ───────────── OB selection (priority M15→…→M1; one live box; first‑touch & gone) ─────────────
+tf1 = tfYes("15", obM15), tf2 = tfYes("12", obM12), tf3 = tfYes("10", obM10), tf4 = tfYes("8", obM08)
+tf5 = tfYes("6", obM06),  tf6 = tfYes("5",  obM05), tf7 = tfYes("3",  obM03), tf8 = tfYes("2", obM02), tf9 = tfYes("1", obM01)
+[hasZ, isBull, obTop, obBot, obTime, obTf, firstTouch] = CND.ob_pick(tf1, tf2, tf3, tf4, tf5, tf6, tf7, tf8, tf9, obUseWick)
+
+// Persist the *current* selected OB until consumed
+var bool  obActive = false
+var bool  obBull   = false
+var float obA_Top  = na
+var float obA_Bot  = na
+var string obA_Tf  = ""
+var float obA_Time = na
+var box obBox      = na
+
+newSel = hasZ and (not obActive)
+if newSel
+    obActive := true
+    obBull   := isBull
+    obA_Top  := obTop
+    obA_Bot  := obBot
+    obA_Tf   := obTf
+    obA_Time := obTime
+    if not na(obBox)
+        box.delete(obBox)
+    obColor = obBull ? color.new(color.green, 78) : color.new(color.red, 78)
+    // Create box with current bar only to avoid the 500-bar limit
+    obBox := box.new(left=bar_index, top=obA_Top, right=bar_index, bottom=obA_Bot, bgcolor=obColor, border_color=color.new(color.gray, 60))
+
+// Move OB box forward
+if obActive and not na(obBox)
+    // Use bar_index to avoid the 500-bar future limit
+    box.set_right(obBox, bar_index)
+    box.set_left(obBox, math.min(bar_index, box.get_left(obBox)))
+
+// First‑touch consumption & mitigation test
+mitigatedNow = obActive and obBull and (low <= obA_Top and low >= obA_Bot) or (obActive and not obBull and (high >= obA_Bot and high <= obA_Top))
+if mitigatedNow
+    label.new(bar_index, obA_Top, "OB "+obA_Tf+" mitigated", style=label.style_label_down, textcolor=color.white, color=color.new(color.black, 0))
+    if not showOBhist and not na(obBox)
+        box.delete(obBox)
+        obBox := na
+    obActive := false
+
+// ───────────── Entry validation chain (Clean Mode marks only) ─────────────
+// Risk cap: compute % from OB edge
+longArmed  = (side != "Shorts") and longTLBreak and bosUpAny and (divBullThisBar) and mitigatedNow and obBull
+shortArmed = (side != "Longs")  and shortTLBreak and bosDnAny and (divBearThisBar) and mitigatedNow and (not obBull)
+
+// Stop from OB far edge
+slPctLong  = na(obA_Top) or na(obA_Bot) ? na : math.abs( (obA_Bot - close) / close ) * 100
+slPctShort = na(obA_Top) or na(obA_Bot) ? na : math.abs( (close - obA_Top) / close ) * 100
+riskOKLong  = na(slPctLong)  ? false : slPctLong  <= riskMaxSL
+riskOKShort = na(slPctShort) ? false : slPctShort <= riskMaxSL
+
+canTrade = allowNow()
+
+enterLong  = cleanMode and canTrade and longArmed  and riskOKLong
+enterShort = cleanMode and canTrade and shortArmed and riskOKShort
+
+plotshape(enterLong,  title="DBS+ LONG",  style=shape.arrowup,   color=color.new(color.lime, 0), location=location.belowbar, size=size.small, text="DBS+ Long")
+plotshape(enterShort, title="DBS+ SHORT", style=shape.arrowdown, color=color.new(color.red,  0), location=location.abovebar, size=size.small, text="DBS+ Short")
+
+// Alerts (JSON‑lite)
+alertcondition(enterLong,  "DBS+ Long",  "DBS+ Long Entry Signal")
+alertcondition(enterShort, "DBS+ Short", "DBS+ Short Entry Signal")
