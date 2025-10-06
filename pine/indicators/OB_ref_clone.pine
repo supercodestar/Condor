@@ -1,0 +1,153 @@
+//@version=6
+indicator("Condor — OB Only (Step 1, final v6)", overlay=true)
+
+// ===== Inputs
+modeClean   = input.string("Clean (Chart TF only)", "OB Visibility",
+     options = ["Clean (Chart TF only)", "Confluence (All enabled TFs)"])
+showDebug   = input.bool(false, "Debug labels (TF tags)")
+
+useM15 = input.bool(true,  "Show M15 (Confluence)")
+useM12 = input.bool(true,  "Show M12 (Confluence)")
+useM10 = input.bool(true,  "Show M10 (Confluence)")
+useM8  = input.bool(true,  "Show M8  (Confluence)")
+useM6  = input.bool(true,  "Show M6  (Confluence)")
+useM5  = input.bool(true,  "Show M5  (Confluence)")
+useM3  = input.bool(true,  "Show M3  (Confluence)")
+useM2  = input.bool(true,  "Show M2  (Confluence)")
+useM1  = input.bool(true,  "Show M1  (Confluence)")
+
+colBullAct  = color.new(color.lime, 75)
+colBearAct  = color.new(color.red,  75)
+colMitig    = color.new(color.gray, 80)
+ttlActive   = input.int(200, "Active OB TTL (bars)", minval=1)
+
+var string[]  TFs   = array.from("15","12","10","8","6","5","3","2","1")
+var bool[]    TFen  = array.from(useM15,useM12,useM10,useM8,useM6,useM5,useM3,useM2,useM1)
+
+var box[]   boxes   = array.new_box()
+var float[] tops    = array.new_float()
+var float[] bots    = array.new_float()
+var int[]   tStart  = array.new_int()
+var int[]   tRight  = array.new_int()
+var bool[]  mitig   = array.new_bool()
+var int[]   bornBar = array.new_int()
+var string[]whoTF   = array.new_string()
+
+inCleanMode = modeClean == "Clean (Chart TF only)"
+tfLabel(string s) => "M" + s
+
+// Option: allow equal highs/lows to count as a break
+useEqBreak = input.bool(true, "Count equal high/low as break")
+
+// ===== Correct 3-candle detector on current TF (anchor = [2], trigger at bar close)
+obPulse_curr_tf() =>
+    bool bullOB = false
+    bool bearOB = false
+    float h = na
+    float l = na
+    int   t = na
+    if bar_index >= 2 and barstate.isconfirmed
+        bool brokeUp   = useEqBreak ? high[1] >= high[2] : high[1] > high[2]
+        bool brokeDown = useEqBreak ? low[1]  <= low[2]  : low[1]  < low[2]
+        bullOB := (close[2] < open[2]) and (close[1] > open[1]) and brokeUp
+        bearOB := (close[2] > open[2]) and (close[1] < open[1]) and brokeDown
+        if bullOB or bearOB
+            h := high[2]
+            l := low[2]
+            t := time[2]   // anchor to the source candle
+    [bullOB, bearOB, h, l, t]
+
+// ===== Correct 3-candle detector on other TFs, projected to chart
+obPulse_tf(string tf) =>
+    bool bull = request.security(syminfo.tickerid, tf, barstate.isconfirmed and (close[2] < open[2]) and (close[1] > open[1]) and (useEqBreak ? high[1] >= high[2] : high[1] > high[2]))
+    bool bear = request.security(syminfo.tickerid, tf, barstate.isconfirmed and (close[2] > open[2]) and (close[1] < open[1]) and (useEqBreak ? low[1] <= low[2] : low[1] < low[2]))
+    float hi = request.security(syminfo.tickerid, tf, ((close[2] < open[2]) and (close[1] > open[1]) and (useEqBreak ? high[1] >= high[2] : high[1] > high[2])) or ((close[2] > open[2]) and (close[1] < open[1]) and (useEqBreak ? low[1]  <= low[2]  : low[1]  < low[2])) ? high[2] : na)
+    float lo = request.security(syminfo.tickerid, tf, ((close[2] < open[2]) and (close[1] > open[1]) and (useEqBreak ? high[1] >= high[2] : high[1] > high[2])) or ((close[2] > open[2]) and (close[1] < open[1]) and (useEqBreak ? low[1]  <= low[2]  : low[1]  < low[2])) ? low[2]  : na)
+    int   tm = request.security(syminfo.tickerid, tf, ((close[2] < open[2]) and (close[1] > open[1]) and (useEqBreak ? high[1] >= high[2] : high[1] > high[2])) or ((close[2] > open[2]) and (close[1] < open[1]) and (useEqBreak ? low[1]  <= low[2]  : low[1]  < low[2])) ? time[2] : na)
+    [bull, bear, hi, lo, tm]
+
+// ===== Create OB
+newOB(float top, float bot, int t0, color c, string tfTag) =>
+    box b = box.new(t0, top, time, bot, xloc=xloc.bar_time, bgcolor=c, border_color=color.new(color.white, 85))
+    array.push(boxes, b)
+    array.push(tops,  top)
+    array.push(bots,  bot)
+    array.push(tStart,t0)
+    array.push(tRight,time)
+    array.push(mitig, false)
+    array.push(bornBar, bar_index)
+    array.push(whoTF, tfTag)
+    if showDebug
+        label.new(t0, top, "OB " + tfTag, xloc=xloc.bar_time, style=label.style_label_left, textcolor=color.new(color.white, 0), color=color.new(color.black, 70), size=size.tiny)
+
+// ===== Maintain boxes (forward pass + deferred deletions)
+updateBoxes() =>
+    sz = array.size(boxes)
+    if sz == 0
+        na
+    else
+        int[] toRemove = array.new_int()
+        // forward loop is safe; we only collect deletions here
+        for i = 0 to sz - 1
+            box b    = array.get(boxes, i)
+            float tp = array.get(tops,  i)
+            float bt = array.get(bots,  i)
+            bool m   = array.get(mitig, i)
+            int  tr  = array.get(tRight,i)
+            int  bb  = array.get(bornBar,i)
+
+            if not m
+                // TTL for active only
+                if bar_index - bb >= ttlActive
+                    array.push(toRemove, i)
+                else
+                    // Extend while active
+                    box.set_right(b, time)
+                    array.set(tRight, i, time)
+
+                    // First-touch mitigation
+                    bool touched = (high >= bt) and (low <= tp)
+                    if touched
+                        box.set_bgcolor(b, colMitig)
+                        box.set_right(b, time) // freeze at touch bar
+                        array.set(mitig, i, true)
+                        array.set(tRight, i, time)
+            else
+                // Ghost: keep right edge at mitigation bar
+                box.set_right(b, tr)
+                box.set_bgcolor(b, colMitig)
+
+        // remove collected indices from highest to lowest
+        remN = array.size(toRemove)
+        if remN > 0
+            for r = 0 to remN - 1
+                idx = array.get(toRemove, remN - 1 - r)
+                box.delete(array.get(boxes, idx))
+                array.remove(boxes, idx)
+                array.remove(tops, idx)
+                array.remove(bots, idx)
+                array.remove(tStart, idx)
+                array.remove(tRight, idx)
+                array.remove(mitig, idx)
+                array.remove(bornBar, idx)
+                array.remove(whoTF, idx)
+
+// ===== Emit OBs
+[bBull, bBear, hC, lC, tC] = obPulse_curr_tf()
+if bBull
+    newOB(hC, lC, tC, colBullAct, "M" + str.tostring(timeframe.multiplier))
+if bBear
+    newOB(hC, lC, tC, colBearAct, "M" + str.tostring(timeframe.multiplier))
+
+if not inCleanMode
+    for j = 0 to array.size(TFs) - 1
+        if array.get(TFen, j)
+            string tfS = array.get(TFs, j)
+            [sBull, sBear, hT, lT, tT] = obPulse_tf(tfS)
+            if sBull
+                newOB(hT, lT, tT, colBullAct, "M" + tfS)
+            if sBear
+                newOB(hT, lT, tT, colBearAct, "M" + tfS)
+
+// ===== Per-bar maintenance
+updateBoxes()
