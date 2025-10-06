@@ -1,0 +1,17 @@
+//@version=6
+library("Condor_Library", overlay=true)
+
+// OB detector — returns arrays/tuples; filled in Step 3
+// export ob_detect(...) => ...
+
+// BOS detector (two-candle legs, close-based, equality allowed)
+// export bos_detect(...) => ...
+
+// FVG detector (directional validity + 90% fill rule)
+// export fvg_detect(...) => ...
+
+// Divergence (VuManChu/MC-style dots on confirmed pivots)
+// export div_detect(...) => ...
+
+// VWAP helpers (daily reset at Asia open)
+// export vwap_daily(...) => ...
